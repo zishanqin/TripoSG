@@ -22,6 +22,68 @@ from .vae import DiagonalGaussianDistribution
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
+def _fps_single(points: torch.Tensor, num_samples: int) -> torch.Tensor:
+    device = points.device
+    N = points.shape[0]
+    num_samples = min(num_samples, N)
+
+    idx = torch.zeros(num_samples, dtype=torch.long, device=device)
+    dist = torch.full((N,), float("inf"), device=device)
+
+    farthest = torch.randint(0, N, (1,), device=device)[0]
+
+    for i in range(num_samples):
+        idx[i] = farthest
+        centroid = points[farthest].unsqueeze(0)
+        dist_new = (points - centroid).pow(2).sum(dim=-1)
+        dist = torch.minimum(dist, dist_new)
+        farthest = torch.argmax(dist)
+
+    return idx
+
+
+def fps(
+    x: torch.Tensor,
+    batch: torch.Tensor | None = None,
+    ratio: float | None = None,
+    num_samples: int | None = None,
+):
+    if x.dim() == 3 and batch is None:
+        B, N, C = x.shape
+        x_flat = x.reshape(B * N, C)
+        batch = torch.repeat_interleave(torch.arange(B, device=x.device), N)
+        return fps(x_flat, batch=batch, ratio=ratio, num_samples=num_samples)
+
+    assert x.dim() == 2, f"Expected x (N, C), got {x.shape}"
+
+    N = x.shape[0]
+    device = x.device
+
+    if batch is None:
+        if num_samples is None:
+            assert ratio is not None
+            num_samples = max(1, int(ratio * N))
+        return _fps_single(x, num_samples)
+
+    batch = batch.to(device)
+    all_idx = []
+
+    for b in batch.unique(sorted=True):
+        mask = (batch == b)
+        x_b = x[mask]
+        Nb = x_b.shape[0]
+
+        if num_samples is not None:
+            k = min(num_samples, Nb)
+        else:
+            k = max(1, int(ratio * Nb))
+
+        idx_local = _fps_single(x_b, k)
+        global_idx = mask.nonzero(as_tuple=False).squeeze(1)[idx_local]
+        all_idx.append(global_idx)
+
+    return torch.cat(all_idx, dim=0)
+
 
 class TripoSGEncoder(nn.Module):
     def __init__(
